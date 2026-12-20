@@ -1,0 +1,29 @@
+#!/bin/sh
+# Keep the web interface usable if its selected theme is not installed any more.
+# The stock themes (Design, Argon, WinBox) are left out of this build and Vantage is the default.
+# If the configured theme folder is missing, fall back to Vantage, or else to Bootstrap.
+# Runs once on first boot. A theme that is installed is never changed here.
+
+cur="$(uci -q get luci.main.mediaurlbase)"
+
+check_theme() {
+	case "$1" in
+	/luci-static/*)
+		[ -d "/www/luci-static/${1#/luci-static/}" ]
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+if ! check_theme "$cur"; then
+	if [ -d /www/luci-static/vantage ]; then
+		uci -q set luci.main.mediaurlbase='/luci-static/vantage'
+	else
+		uci -q set luci.main.mediaurlbase='/luci-static/bootstrap'
+	fi
+	uci -q commit luci
+fi
+
+exit 0

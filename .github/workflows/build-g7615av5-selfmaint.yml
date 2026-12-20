@@ -1,0 +1,198 @@
+name: Build ZWRT G7615AV5 (self-maintained)
+
+# Builds one image for one home ONT from pure upstream fxfall/ZWRT, at the commit pinned in
+# scripts/build_g7615av5_selfmaint.sh. The whole recipe lives in that script, so a local Linux or
+# WSL run of the same script rehearses exactly what this workflow does.
+#
+# Output: one workflow artifact with the sysupgrade image, the package manifest, the resolved
+# configuration and checksums. Nothing is released, and nothing is committed by this workflow.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-g7615av5-selfmaint
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build zte_g7615av5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 420
+
+    steps:
+      - name: Checkout this toolkit
+        uses: actions/checkout@v4
+        with:
+          path: toolkit
+          persist-credentials: false
+
+      - name: Read the pinned inputs from the build script
+        run: |
+          eval "$(bash toolkit/scripts/build_g7615av5_selfmaint.sh --show-pins)"
+          echo "UPSTREAM_SHA=$UPSTREAM_SHA"
+          echo "HONK_TAG=$HONK_TAG  HONK_PKGS_SHA=$HONK_PKGS_SHA  VANTAGE_SHA=$VANTAGE_SHA"
+          echo "UPSTREAM_SHA=$UPSTREAM_SHA" >> "$GITHUB_ENV"
+          echo "short_sha=${UPSTREAM_SHA:0:10}" >> "$GITHUB_ENV"
+
+      - name: Free disk space on the runner (only when less than 55 GiB are free)
+        run: |
+          free_gb() { df -BG --output=avail / | tail -n 1 | tr -dc '0-9'; }
+          df -h /
+          if [ "$(free_gb)" -lt 55 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
+            if [ "$(free_gb)" -lt 45 ]; then
+              sudo docker image prune --all --force || true
+            fi
+          fi
+          df -h /
+          echo "free disk space: $(free_gb) GiB"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          pkgs=(
+            autoconf automake autopoint binutils bison build-essential
+            bzip2 ccache cmake cpio curl device-tree-compiler flex gawk gettext
+            git gperf help2man intltool libelf-dev libglib2.0-dev libgnutls28-dev libgmp-dev
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev
+            libssl-dev libtool libyaml-dev ninja-build p7zip p7zip-full patch pkgconf
+            python3 python3-docutils python3-ply python3-pyelftools re2c rsync squashfs-tools
+            swig texinfo unzip wget xxd zlib1g-dev zstd file
+            gcc-multilib g++-multilib lib32gcc-s1 libc6-dev-i386
+          )
+          avail=()
+          for p in "${pkgs[@]}"; do
+            if apt-cache show "$p" >/dev/null 2>&1; then avail+=("$p"); fi
+          done
+          # --no-install-recommends: the recommends of this list pull in TeX Live and Java for nothing
+          sudo apt-get install -y --no-install-recommends "${avail[@]}"
+
+      - name: Clone upstream fxfall/ZWRT at the pinned commit
+        run: |
+          # A short commit id cannot be fetched; the script only accepts the full 40-character id.
+          git init -q zwrt
+          git -C zwrt remote add origin https://github.com/fxfall/ZWRT.git
+          git -C zwrt fetch -q --depth 1 origin "$UPSTREAM_SHA"
+          git -C zwrt checkout -q --detach FETCH_HEAD
+          test "$(git -C zwrt rev-parse HEAD)" = "$UPSTREAM_SHA"
+          git -C zwrt log -1 --format='upstream: %h %cd %s' --date=short
+
+      - name: Restore source downloads (dl/)
+        id: cache-dl
+        uses: actions/cache/restore@v4
+        with:
+          path: zwrt/dl
+          key: selfmaint-dl-${{ env.UPSTREAM_SHA }}-${{ hashFiles('toolkit/scripts/build_g7615av5_selfmaint.sh') }}
+          restore-keys: |
+            selfmaint-dl-${{ env.UPSTREAM_SHA }}-
+            selfmaint-dl-
+
+      - name: Restore compiler cache
+        id: cache-ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: zwrt/.ccache
+          key: selfmaint-ccache-${{ env.UPSTREAM_SHA }}-${{ github.run_id }}
+          restore-keys: |
+            selfmaint-ccache-${{ env.UPSTREAM_SHA }}-
+            selfmaint-ccache-
+
+      - name: Restore host tools and cross toolchain
+        id: cache-toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            zwrt/staging_dir/host
+            zwrt/staging_dir/hostpkg
+            zwrt/staging_dir/toolchain-*
+          key: selfmaint-toolchain-${{ hashFiles('zwrt/tools/**', 'zwrt/toolchain/**', 'zwrt/include/toolchain-build.mk') }}
+
+      - name: Restore feed checkouts
+        id: cache-feeds
+        uses: actions/cache/restore@v4
+        with:
+          path: zwrt/feeds
+          key: selfmaint-feeds-${{ hashFiles('zwrt/feeds.conf.default') }}
+
+      # A restored toolchain is only reused when its stamp files are newer than the fresh checkout.
+      - name: Mark a restored toolchain as up to date
+        if: ${{ steps.cache-toolchain.outputs.cache-hit == 'true' }}
+        run: |
+          find zwrt/staging_dir/host/stamp zwrt/staging_dir/hostpkg/stamp zwrt/staging_dir/toolchain-*/stamp -type f -exec touch {} + 2>/dev/null || true
+          echo "toolchain cache restored: $(ls -d zwrt/staging_dir/toolchain-* | sed 's#.*/##')"
+
+      - name: Build
+        env:
+          OUT_DIR: ${{ github.workspace }}/release_assets
+          DIAG_DIR: ${{ github.workspace }}/diagnostics
+          UPSTREAM_SHA: ${{ env.UPSTREAM_SHA }}
+        run: |
+          bash toolkit/scripts/build_g7615av5_selfmaint.sh "$GITHUB_WORKSPACE/zwrt"
+
+      # Caches are saved after every run, failed or not, so that a second run starts from what
+      # the first one already downloaded and compiled.
+      - name: Save source downloads (dl/)
+        if: ${{ always() && steps.cache-dl.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: zwrt/dl
+          key: ${{ steps.cache-dl.outputs.cache-primary-key }}
+
+      - name: Save compiler cache
+        if: ${{ always() && steps.cache-ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: zwrt/.ccache
+          key: ${{ steps.cache-ccache.outputs.cache-primary-key }}
+
+      - name: Save host tools and cross toolchain
+        if: ${{ always() && steps.cache-toolchain.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            zwrt/staging_dir/host
+            zwrt/staging_dir/hostpkg
+            zwrt/staging_dir/toolchain-*
+          key: ${{ steps.cache-toolchain.outputs.cache-primary-key }}
+
+      - name: Put the feed checkouts back into their original state
+        if: ${{ success() && steps.cache-feeds.outputs.cache-hit != 'true' }}
+        run: |
+          for d in zwrt/feeds/*; do
+            [ -d "$d/.git" ] || continue
+            git -C "$d" checkout -- . 2>/dev/null || true
+            git -C "$d" clean -fd 2>/dev/null || true
+          done
+
+      - name: Save feed checkouts
+        if: ${{ success() && steps.cache-feeds.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: zwrt/feeds
+          key: ${{ steps.cache-feeds.outputs.cache-primary-key }}
+
+      # Uploaded whether the checks passed or not: a finished image is never thrown away. Read
+      # verification.txt in the artifact before flashing anything.
+      - name: Upload build output
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-g7615av5-selfmaint-${{ env.short_sha }}
+          path: release_assets/*
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Upload build logs and diagnostics
+        if: ${{ !success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-g7615av5-selfmaint-${{ env.short_sha }}-diagnostics
+          path: |
+            diagnostics/**
+            zwrt/logs/**
+          retention-days: 14
+          if-no-files-found: ignore

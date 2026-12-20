@@ -12,3 +12,6 @@ files-lite/** text eol=lf
 *.nft text eol=lf
 *.manifest text eol=lf
 sha256sums text eol=lf
+files-selfmaint/** text eol=lf
+patches/** text eol=lf
+.github/workflows/*.yml text eol=lf

@@ -1,0 +1,24 @@
+From: ZWRT-G7615AV5 toolkit
+Subject: [PATCH] backports: mac80211: drop strncpy() for Linux >= 7.2
+
+Linux 7.2 removed strncpy() from the kernel. The only remaining caller
+built here is the drv_switch_vif_chanctx tracepoint in net/mac80211/trace.h,
+which is compiled only when kernel tracing is enabled (e.g. via
+KERNEL_DEBUG_INFO_BTF -> KERNEL_BPF_EVENTS). Use strscpy_pad(), which
+keeps the zero padding and also guarantees NUL termination.
+---
+--- a/net/mac80211/trace.h
++++ b/net/mac80211/trace.h
+@@ -1796,9 +1796,9 @@
+ 				SWITCH_ENTRY_ASSIGN(vif.vif_type, vif->type);
+ 				SWITCH_ENTRY_ASSIGN(vif.p2p, vif->p2p);
+ 				SWITCH_ENTRY_ASSIGN(link_id, link_conf->link_id);
+-				strncpy(local_vifs[i].vif.vif_name,
+-					sdata->name,
+-					sizeof(local_vifs[i].vif.vif_name));
++				strscpy_pad(local_vifs[i].vif.vif_name,
++					    sdata->name,
++					    sizeof(local_vifs[i].vif.vif_name));
+ 				SWITCH_ENTRY_ASSIGN(old_chandef.control_freq,
+ 						old_ctx->def.chan->center_freq);
+ 				SWITCH_ENTRY_ASSIGN(old_chandef.freq_offset,
